@@ -315,3 +315,211 @@ pytest -q
 python3 scripts/demo_api.py
 ./scripts/demo_walkthrough.sh
 ```
+
+---
+
+## 七、第二轮修复：`/api/v1/captures` 观测 ID 冲突原子性与写盘故障（2026-12-06）
+
+> 本轮任务（值班事故口径）：抓包追加返回观测 ID 冲突后，批次中“先处理的记录”
+> 仍可能被查到、溯源据此误报冲突；替换摘要写盘报错时新批次仍可能出现在查询里。
+> 要求：追加核对“本批 ID + 该解析器已有同号记录”，替换只核对本批；同号同内容
+> 只存一条，同号异内容报冲突并整批退回；冲突或写盘失败后查询/溯源继续使用此前
+> 名称与摘要，后续写盘与重启只保留成功批次；查询/溯源与上传交错时每次使用提交前
+> 或提交后的整份摘要；用现有 Docker Compose 启动并从 /docs 试传摘要、发起溯源；
+> 自测批内重号与写盘故障后的溯源并如实报告。
+
+### 7.1 修复前缺陷（本会话真实复现，脚本 `/tmp/drill/repro_bug.py`）
+
+在未改动的旧代码上复现到全部目标缺陷：
+
+1. **批内重号存两条**：同一批两条 `observation_id=d1` 且内容完全相同，
+   旧实现返回 `total=2`（期望 1）。
+2. **冲突时先处理记录已落内存和磁盘**：解析器已有 `exist`；新批次顺序为
+   `new-a`、`new-b`、与已有同号异内容的 `exist`。旧实现边遍历边 append，
+   命中冲突抛 `409 CAPTURE_ID_CONFLICT` 时 `new-a/new-b` 已进入内存桶，
+   且 `_reject()` 还把**已被部分修改的状态** `_persist_locked()` 落盘。
+   实测冲突后 `GET /captures` 与 `state.json` 中 IDs 均为
+   `['exist','new-a','new-b']`——值班员会查到这批先处理的记录，引擎会把
+   `new-a`（与 `exist` 同秒不同值）判成 `CAPTURE_CONFLICT_SAME_INSTANT` 误报。
+3. **全新解析器批内同号异内容**：旧实现不做批内核对，两条 `x1`（值
+   `.1/.2`）都被存入，`GET` 返回 `(['x1','x1'], '解析器丙')`，且空名桶
+   已通过 `setdefault` 建立。
+4. **写盘失败内存不回滚**：旧实现先改内存再 `_persist_locked()`，`OSError`
+   直接穿透为 500（无统一错误码），而内存已是新批次，查询会读到未落盘的新摘要。
+
+### 7.2 修复内容（全部在应用层，未改 Dockerfile / compose / 依赖）
+
+**`app/store.py`（核心）**
+
+- 持久化重构：`_persist_locked()` 增加 `captures=/audit=` 候选覆盖参数，
+  拆出 `_build_state_payload_locked()` 与 `_atomic_write_state_locked()`
+  （仍为 `*.json.tmp + os.replace` 原子替换）；新增 `_audit_event()` 统一
+  审计事件构造，保证候选写盘载荷与提交后内存审计是同一条事件。
+- 重写 `Store.ingest_captures()` 为三阶段原子提交（全程持 `RLock`）：
+  1. `canonical_observation` 规范化后，调用纯函数
+     `_reconcile_capture_observations(existing, incoming, mode)` 做全部核对与
+     结果列表构造，**不触碰 `self.captures`**；冲突走 `_reject`（审计 + 尽力
+     落盘旧状态）并抛出；
+  2. 构造“提交后整份” `new_captures`（`dict(self.captures)` 后替换目标桶）
+     与含成功审计事件的候选载荷，**先原子写盘**；`OSError` 翻译为
+     `StoreError("CAPTURE_PERSIST_FAILED", ..., 500)`，经 `_reject` 记录，
+     内存保持旧桶、旧名称；
+  3. 写盘成功后才 `self.captures = new_captures; self.audit = prospective_audit`
+     一次性提交。
+- 新增纯合并规则 `_reconcile_capture_observations()`：
+  - `append`：先建“已有同号索引”，每条 incoming 先比对已有记录（同号同内容→
+    `idempotent` 折叠；同号异内容→`CAPTURE_ID_CONFLICT`），再比对本批已见
+    （同号同内容→`deduped`；同号异内容→冲突），新 ID 才加入；
+  - `replace`：只建本批索引，同号同内容折叠一条、同号异内容冲突；**完全不读
+    旧摘要**；
+  - 冲突消息带双方 `ts/qname/qtype/value/ttl_remaining` 摘要与 scope
+    （“与该解析器已有记录同号”/“在本批内重复出现”）。
+- `query_captures()` 改为在锁内返回逐份 `dict(o)` 的整份快照副本；提交是桶
+  整体替换，配合既有锁，保证查询/溯源并发时只看到提交前或提交后的整份摘要。
+- 现场演练额外发现并修复一个关联缺口：**持续写盘故障期间
+  `POST /investigations` 会因 `save_report()` 无条件落盘抛 `OSError` 而 500**
+  （分析其实已完成、报告已入内存）。现 `save_report()` 把报告先入内存供
+  `GET /investigations/{id}` 取回，落盘 `OSError` 降级为内存审计事件
+  `REPORT_PERSIST_FAILED`，不阻断溯源；下次成功写盘会把报告一并持久化。
+- 成功响应新增 `received / added / deduplicated / idempotent_matches`，
+  保留 `accepted=len(incoming)` 与 `total` 向后兼容。
+
+**`app/main.py` / `app/models.py`（接口契约与 /docs）**
+
+- `POST /api/v1/captures` 增加中文 docstring（FastAPI 据此生成 OpenAPI
+  description），写明两种模式的核对范围、去重/冲突/退回/写盘原子与并发快照语义；
+- `GET /api/v1/meta` 的 `reason_codes` 新增 `CAPTURE_ID_CONFLICT`、
+  `CAPTURE_PERSIST_FAILED`、`CAPTURES_NOT_FOUND`；
+- `CapturesBatchIn.mode` 字段描述更新为新核对口径，/docs 的 schema 与接口
+  说明均可直接看到。
+
+**测试与可复现脚本**
+
+- 新增 `tests/test_captures_atomicity.py`（**11 个测试**）：批内同号同内容
+  只存一条；批内同号异内容整批退回且新解析器不出现；append 与已有同号冲突时
+  先处理记录回滚且溯源不再误报 `SAME_INSTANT`；对已有同号同内容幂等；
+  replace 不核对旧同号（允许同号异内容）、replace 批内冲突保留上次成功结果、
+  replace 批内同号同内容折叠；`FlakyWriteStore` 故障注入下 store/API 两层的
+  500、旧名称旧摘要、磁盘与重启只保留成功批次、恢复后成功批次持久化；持续故障
+  期间溯源仍 200 且报告可取回；8 写线程 + 6 读/溯源线程交错下快照 ID 唯一、
+  计数恒为某个已提交整份（`1+5k`）、引擎观测数与快照一致；OpenAPI/meta 契约。
+- 新增 `scripts/verify_capture_atomicity.py`：对运行中服务的 **20 项 HTTP
+  断言**（含 /docs、OpenAPI、/meta 与全部五条语义线），可直接对 Compose 栈
+  运行：`BASE_URL=http://localhost:8000 python3 scripts/verify_capture_atomicity.py`。
+- 更新 `README.md`：/docs 最短路径加入“先传摘要再溯源”；§4.4 重写为完整
+  ID 原子性口径；接口表、目录树与测试数（36→47）同步。
+
+### 7.3 实测结果（均为本会话真实执行）
+
+**自动化测试**（依赖按 `requirements.txt` 钉版装入独立 `/tmp/pylibs`，
+fastapi 0.115.6 / pydantic 2.10.4 / pytest 8.3.4，Python 3.11.2）：
+
+```bash
+PYTHONPATH=/tmp/pylibs:/workspace python3 -m pytest tests -q
+# 修复前基线：36 passed
+# 修复后最终：47 passed, 1 warning in 10.05s   （原 36 项无回归 + 新增 11 项）
+python3 -m compileall app scripts tests        # COMPILE_OK
+```
+
+存储级修复验证脚本 `/tmp/drill/verify_fix.py` 六组断言全部 PASS：
+批内同号同内容 `total=1 deduped=1`；与已有冲突后查询/磁盘 IDs 均为
+`['exist']` 且名称不变；全新解析器批内异号后 `query=None`、解析器列表不含它；
+replace 允许旧同号异内容（2 条/新名称）、replace 批内异号退回后旧结果保留；
+故障注入写失败返回 `CAPTURE_PERSIST_FAILED/500` 且内存/重启均为旧批次 A，
+恢复后 append B 成功并在再次重启后为 `['g1','g2']`。
+
+**真实 uvicorn 进程 + 真实 HTTP（与 Dockerfile CMD 相同的启动方式、
+compose 等价环境变量、独立状态文件模拟命名卷）**：
+
+```bash
+PYTHONPATH=/tmp/pylibs:/workspace \
+DNS_TRACE_STATE_FILE=/tmp/dns-trace-live2/data/state.json DNS_TRACE_SEED_DEMO=1 \
+TZ=UTC python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers
+```
+
+- `GET /health` → 200，首启自动播种 `instances=7 history_versions=6
+  resolvers=1`；`GET /docs` → 200 `text/html`，标题
+  “DNS 答复溯源 API - Swagger UI”；`/openapi.json` 中 POST
+  `/api/v1/captures` 的 description 含新语义。
+- `python3 scripts/demo_api.py` → **EXIT=0**（最终代码上复跑）：主链路汇总
+  `observation_count=15 segment_count=5 generation_count=7
+  cross_instance_chains=1`，六个诊断码（含 `CAPTURE_CONFLICT_OVERLAPPING_
+  GENERATIONS`、`CROSS_INSTANCE_RETRIEVAL`、`WRONG_ANSWER_ATTRIBUTED` 等）
+  齐备；更正流程 T0 300→240、R `01:58:20Z→01:59:20Z`、旧报告不可变断言
+  输出正常。`./scripts/demo_walkthrough.sh`（curl+jq）→ **EXIT=0**。
+- `python3 scripts/verify_capture_atomicity.py` → **20 通过 / 0 失败，
+  EXIT=0**。关键输出：冲突后溯源
+  `observation_count=1`、`codes=['INSTANCE_NOT_LISTED_OR_NO_HISTORY']`，
+  无 `CAPTURE_CONFLICT_SAME_INSTANT` 误报、报告不含残留 `z-new-1`。
+- **写盘故障真实文件系统演练**（`/tmp/drill/live_fault_drill.py`，对运行中的
+  uvicorn；把状态目录 `chmod 0500` 使 `state.json.tmp` 无法创建，结束后
+  恢复 `0700`）→ **10/10 PASS**：
+  - 故障期替换批次 B1 返回 `500 {"error":{"code":"CAPTURE_PERSIST_FAILED",
+    "message":"... PermissionError: [Errno 13] Permission denied:
+    '/tmp/dns-trace-live2/data/state.json.tmp' ..."}}`；
+  - 故障中 `GET /captures?resolver_id=r-live-fault` 仍为旧名称
+    “写盘故障前-旧名称” + 仅 `a1`；
+  - 故障中 `POST /investigations` → **200**，基于旧摘要
+    `count=1、observed_values=['192.0.2.1']`（验证 save_report 降级修复）；
+  - 磁盘 `state.json` 中仍是 A，失败批次 `b1/203.0.113.99` 未落盘；
+  - 权限恢复后成功批次 C1（`c1/198.51.100.88`，名称“写盘恢复后-新名称”）
+    写入 200，GET 与磁盘均只保留 C1。
+- **重启核对**（SIGTERM 停服 → 同一 `state.json` 重新启动 uvicorn，
+  `/tmp/drill/restart_check.py`）→ **9/9 PASS**：种子 7/6 仍在；
+  `r-live-fault` 重启后为 C1/新名称且 B1 从未恢复；冲突场景旧批次 `z1`
+  与 `r-verify-conf-ba215d3a` 仍在、`z-new-1` 不存在；审计链含
+  `CAPTURE_PERSIST_FAILED` 与 `REPORT_PERSIST_FAILED`；重启后对 C1 发起
+  溯源 200（`count=1、value=198.51.100.88`），新报告可按 ID 取回。
+
+**Docker Compose 清单核对**：本会话沙箱无 docker 二进制 / daemon / socket
+（`docker: command not found`、`/run/docker.sock` 不存在），uid=1001、
+`CapEff=0`，`unshare -Urm` 即使关闭沙箱仍 `Operation not permitted`，
+无法运行 dockerd / rootless Docker；GitHub 上的 Compose v2 插件二进制下载
+在本网络下停滞/中断（curl exit 18），download.docker.com 连接被重置。
+作为替代，从 PyPI 隔离安装真实的 `docker-compose==1.29.2` 解析器
+（`/tmp/compose-libs`，不污染项目依赖）执行：
+
+```bash
+PYTHONPATH=/tmp/compose-libs:/tmp/pylibs \
+  python3 /tmp/compose-libs/bin/docker-compose -f /workspace/docker-compose.yml config
+# CONFIG_EXIT=0
+```
+
+渲染结果确认服务 `dns-trace`：`build.context=/workspace dockerfile=Dockerfile`、
+`image=dns-answer-trace:1.0.0`、`container_name=dns-answer-trace`、
+端口 `published 8000 target 8000`、四个环境变量（含
+`DNS_TRACE_STATE_FILE=/data/state.json`、`DNS_TRACE_SEED_DEMO:'1'`）、
+healthcheck（CMD python urllib 访问 `/health`，interval 10s/retries 6）、
+`restart: unless-stopped`、命名卷 `dns-trace-data → /data:rw` 均被接受。
+仓库自带 `tests/test_persistence.py::test_compose_and_dockerfile_present_and_
+consistent` 也在 47 项中通过。Compose 文件与 Dockerfile 本轮未改动。
+
+### 7.4 未完成项与限制（如实说明）
+
+1. **未在本沙箱实际执行 `docker compose up --build`**：环境无 Docker
+   daemon、无 root 权限且禁止用户命名空间，容器镜像级运行无法在此完成。
+   已用与 Dockerfile `CMD` 完全相同的 uvicorn 命令、与 compose 等价的环境
+   变量和独立状态文件完成真实进程 + 真实 HTTP 全流程（含 /docs 页面与
+   OpenAPI 契约核对、批内重号、冲突退回、权限故障、重启恢复），并用真实
+   Compose 解析器校验了清单。在有 Docker 的环境执行以下命令即可做最终
+   容器级复核（预期与本地一致）：
+
+   ```bash
+   docker compose up --build -d
+   # 浏览器打开 http://localhost:8000/docs ，按 README §1“最短演示路径”
+   # 上传 /api/v1/captures 并发起 /api/v1/investigations；然后：
+   python3 scripts/verify_capture_atomicity.py   # 20 项断言，应全部 PASS
+   docker compose logs -f dns-trace              # 观察启动与请求日志
+   ```
+
+2. 本轮为应用层修复，**未新增依赖、未改 Compose/Dockerfile**；`/docs`
+   Swagger 静态资源仍走 CDN（见 §5 第 2 条），离线浏览器下页面框架与
+   OpenAPI/API 仍可用。
+3. 存储仍是单机 JSON + 锁 + 原子替换；多副本/高可用不在范围。故障演练使用
+   `chmod 0500` 模拟写盘失败，与磁盘满/`ENOSPC` 在代码路径上同为 `OSError`
+   （pytest 用 `FlakyWriteStore` 同时覆盖了一次性与持续故障）。
+4. 未创建 git commit（用户未要求）；本轮新增/修改均在工作区：修改
+   `app/store.py`、`app/main.py`、`app/models.py`、`README.md`、
+   `REPORT.md`，新增 `tests/test_captures_atomicity.py`、
+   `scripts/verify_capture_atomicity.py`。
+

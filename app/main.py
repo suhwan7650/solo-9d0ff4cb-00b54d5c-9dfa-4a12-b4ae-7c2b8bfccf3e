@@ -176,6 +176,9 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
                 "UNKNOWN_INSTANCE": "历史归属实例不在清单中",
                 "VERSION_EXISTS": "版本已存在，更正请走 PUT",
                 "VERSION_NOT_FOUND": "待更正版本不存在",
+                "CAPTURE_ID_CONFLICT": "抓包 observation_id 同号但内容不同：append 核对本批+已有、replace 只核对本批；整批退回，旧摘要不变",
+                "CAPTURE_PERSIST_FAILED": "抓包摘要写盘失败：整批未提交，查询/溯源/重启继续使用上一成功批次",
+                "CAPTURES_NOT_FOUND": "该递归解析器尚无抓包摘要，请先 POST /api/v1/captures",
             },
         }
 
@@ -229,8 +232,21 @@ text-decoration:none;margin:8px 8px 8px 0} code{background:#f3f4f6;padding:2px 6
 
     # ----------------------------------------------------------------- 3. captures
     @app.post("/api/v1/captures", tags=["3. 递归解析器抓包"],
-              summary="批量上报同一递归解析器的抓包摘要")
+              summary="批量上报同一递归解析器的抓包摘要（同号去重 / 冲突整批退回 / 写盘原子）")
     def post_captures(body: CapturesBatchIn) -> dict[str, Any]:
+        """上报一个递归解析器的抓包摘要，两种模式共用同一套观测 ID 核对：
+
+        - ``mode=append``（默认）：核对**本批内部**重号以及该解析器**已有**
+          同号记录；``mode=replace``：只核对**本批内部**，然后整体替换旧摘要。
+        - 同 ``observation_id`` 且内容相同（时刻/域名/类型/值/剩余 TTL）只存
+          一条：批内重号折叠、重复上报幂等。
+        - 同号内容不同 → ``409 CAPTURE_ID_CONFLICT``，**整批退回**：先处理的
+          记录也不会进入查询或溯源，解析器名称与摘要保持上一成功版本；拒绝
+          事件写入审计。
+        - 状态文件写盘失败 → ``500 CAPTURE_PERSIST_FAILED``：本批不提交内存，
+          磁盘原子替换保证旧状态文件完好；查询、溯源与重启都只看到成功批次。
+        - 上传与查询/溯源并发时，每次读取得的都是提交前或提交后的一整份摘要。
+        """
         return store.ingest_captures(body.resolver_id, body.observations,
                                      resolver_name=body.resolver_name, mode=body.mode)
 

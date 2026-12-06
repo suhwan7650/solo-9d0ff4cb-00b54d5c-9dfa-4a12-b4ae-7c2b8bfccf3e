@@ -112,24 +112,45 @@ class Store:
             self._load()
 
     # ------------------------------------------------------------------ persist
-    def _persist_locked(self) -> None:
-        if not self.state_file:
-            return
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+    def _build_state_payload_locked(self, *, captures: Optional[dict[str, Any]] = None,
+                                    audit: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+        """构造完整持久化载荷。
+
+        抓包原子提交时传入“提交后”的 ``captures`` / ``audit`` 候选，使磁盘
+        写入可以先于内存提交；不传则使用当前 live 状态。
+        """
+        return {
             "schema_version": SCHEMA_VERSION,
             "instances": self.instances,
             "records": list(self.records.values()),
             "revisions": self.revisions,
-            "audit": self.audit[-500:],
-            "captures": self.captures,
             # 报告含完整结果，持久化以便重启后 GET；快照可由记录重建，不持久化
+            "audit": self.audit[-500:] if audit is None else audit,
+            "captures": self.captures if captures is None else captures,
             "reports": self.reports,
         }
+
+    def _atomic_write_state_locked(self, payload: dict[str, Any]) -> None:
+        """临时文件 + ``os.replace`` 原子替换状态文件。
+
+        写入/替换失败时旧状态文件保持原样（tmp 残留不影响下次写入），
+        调用方据此保证“写盘失败不提交新批次”。
+        """
+        if not self.state_file:
+            return
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_file.with_suffix(".json.tmp")
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False)
         os.replace(tmp, self.state_file)
+
+    def _persist_locked(self, *, captures: Optional[dict[str, Any]] = None,
+                        audit: Optional[list[dict[str, Any]]] = None) -> None:
+        """原子落盘当前状态；抓包原子提交时可传入“提交后”的候选整份。"""
+        if not self.state_file:
+            return
+        self._atomic_write_state_locked(
+            self._build_state_payload_locked(captures=captures, audit=audit))
 
     def _load(self) -> None:
         try:
@@ -145,12 +166,16 @@ class Store:
         self.reports = payload.get("reports", {})
 
     # ------------------------------------------------------------------ audit
-    def _log(self, action: str, instance_id: Optional[str], ok: bool, message: str,
-             code: Optional[str] = None) -> None:
-        self.audit.append({
+    def _audit_event(self, action: str, instance_id: Optional[str], ok: bool, message: str,
+                     code: Optional[str] = None) -> dict[str, Any]:
+        return {
             "at": iso_z(), "action": action, "instance_id": instance_id,
             "ok": ok, "code": code, "message": message,
-        })
+        }
+
+    def _log(self, action: str, instance_id: Optional[str], ok: bool, message: str,
+             code: Optional[str] = None) -> None:
+        self.audit.append(self._audit_event(action, instance_id, ok, message, code))
         if len(self.audit) > 1000:
             self.audit = self.audit[-1000:]
 
@@ -280,42 +305,100 @@ class Store:
     # ------------------------------------------------------------------ captures
     def ingest_captures(self, resolver_id: str, observations: list[Any],
                         resolver_name: Optional[str] = None, mode: str = "append") -> dict[str, Any]:
+        """原子上报一个递归解析器的抓包摘要。
+
+        观测 ID 规则（值班口径）：
+
+        * ``append``：同时核对**本批内部**的 observation_id 与该解析器
+          **已有**的同号记录；``replace``：只核对**本批内部**（旧摘要整体
+          被替换，不与旧同号记录比较）；
+        * 同号且内容（时刻/域名/类型/值/剩余 TTL）相同 → **只存一条**：
+          批内重号折叠、对已有同号记录幂等跳过；
+        * 同号内容不同 → ``CAPTURE_ID_CONFLICT``(409)，**整批退回**：
+          本方法在构造任何新状态前完成全部核对，冲突时内存与磁盘都保持
+          上一版解析器名称和摘要；
+        * 写盘出现 ``OSError`` → ``CAPTURE_PERSIST_FAILED``(500)：候选整份
+          先写临时文件并原子 replace，失败时不提交内存；磁盘上仍是上一成功
+          批次，后续写盘与重启都只会保留成功批次。
+
+        校验、候选整份构造、落盘与内存提交都在同一把 ``RLock`` 内；提交是
+        对 ``self.captures[resolver_id]`` 桶的一次性替换，因此并发的查询 /
+        溯源在锁内拿到的永远是“提交前整份”或“提交后整份”快照。
+        """
+        if mode not in ("append", "replace"):
+            raise StoreError("INVALID_MODE", f"mode 只支持 append / replace，收到 {mode!r}", 422)
+
         with self._lock:
-            bucket = self.captures.setdefault(resolver_id, {"name": resolver_name or resolver_id, "observations": []})
-            if resolver_name:
-                bucket["name"] = resolver_name
             incoming = [canonical_observation(o) for o in observations]
-            if mode == "replace":
-                bucket["observations"] = incoming
-            else:
-                existing_ids = {o["observation_id"] for o in bucket["observations"]}
-                for obs in incoming:
-                    if obs["observation_id"] in existing_ids:
-                        # 同 ID 幂等：内容一致则跳过，不一致则冲突
-                        old = next(o for o in bucket["observations"] if o["observation_id"] == obs["observation_id"])
-                        if _obs_fingerprint(old) != _obs_fingerprint(obs):
-                            err = StoreError("CAPTURE_ID_CONFLICT",
-                                             f"observation_id {obs['observation_id']} 已存在且内容不同", 409)
-                            self._reject("captures.ingest", resolver_id, err)
-                            raise err
-                        continue
-                    bucket["observations"].append(obs)
-            bucket["observations"].sort(key=lambda o: (epoch_seconds(o["ts"]), o["observation_id"]))
-            self._log("captures.ingest", resolver_id, True,
-                      f"{mode} 写入 {len(incoming)} 条，解析器现有 {len(bucket['observations'])} 条")
-            self._persist_locked()
-            return {"resolver_id": resolver_id, "resolver_name": bucket["name"],
-                    "accepted": len(incoming), "total": len(bucket["observations"]),
-                    "observations": bucket["observations"]}
+            old_bucket = self.captures.get(resolver_id)
+            old_observations = old_bucket["observations"] if old_bucket is not None else []
+            previous_name = old_bucket.get("name") if old_bucket is not None else None
+            target_name = resolver_name or previous_name or resolver_id
+
+            # 1) 纯核对 + 构造提交后的完整观测列表；失败时 self 尚未被改动。
+            try:
+                final_observations, stats = _reconcile_capture_observations(
+                    existing=old_observations, incoming=incoming, mode=mode)
+            except StoreError as err:
+                self._reject("captures.ingest", resolver_id, err)
+                raise
+
+            final_observations.sort(key=lambda o: (epoch_seconds(o["ts"]), o["observation_id"]))
+            new_bucket: dict[str, Any] = {"name": target_name, "observations": final_observations}
+            # 候选整份 captures：落盘成功前绝不赋给 self.captures。
+            new_captures = dict(self.captures)
+            new_captures[resolver_id] = new_bucket
+
+            # 2) 把“含成功审计事件”的完整候选状态原子写盘。
+            event = self._audit_event(
+                "captures.ingest", resolver_id, True,
+                f"{mode} 上报 {len(incoming)} 条：新增 {stats['added']} 条、"
+                f"同号同内容折叠 {stats['deduped']} 条（其中对已有记录幂等 "
+                f"{stats['idempotent']} 条）；解析器 {resolver_id} 提交后共 "
+                f"{len(final_observations)} 条")
+            prospective_audit = self.audit + [event]
+            if len(prospective_audit) > 1000:
+                prospective_audit = prospective_audit[-1000:]
+            try:
+                # 候选整份先原子落盘（此时 self.captures 仍是旧状态）。
+                self._persist_locked(captures=new_captures, audit=prospective_audit[-500:])
+            except OSError as exc:
+                err = StoreError(
+                    "CAPTURE_PERSIST_FAILED",
+                    f"抓包摘要写盘失败（{type(exc).__name__}: {exc}）；本批未生效，"
+                    f"查询与溯源继续使用解析器 {resolver_id!r} 此前的名称 "
+                    f"{previous_name or resolver_id!r} 与 {len(old_observations)} 条摘要",
+                    500)
+                # 拒绝审计尽力落盘（_reject 内部吞掉二次写盘 OSError）；内存仍为旧状态。
+                self._reject("captures.ingest", resolver_id, err)
+                raise err
+
+            # 3) 落盘成功后一次性提交内存：读侧只会看到旧整份或新整份。
+            self.captures = new_captures
+            self.audit = prospective_audit
+            return {
+                "resolver_id": resolver_id,
+                "resolver_name": target_name,
+                "mode": mode,
+                "received": len(incoming),
+                "accepted": len(incoming),  # 整批通过核对并被接受（去重明细见下）
+                "added": stats["added"],
+                "deduplicated": stats["deduped"],
+                "idempotent_matches": stats["idempotent"],
+                "total": len(final_observations),
+                "observations": [dict(o) for o in final_observations],
+            }
 
     def query_captures(self, resolver_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
             bucket = self.captures.get(resolver_id)
             if bucket is None:
                 return None
+            # 整份快照：观测 dict 均为 JSON 标量，逐份拷贝后可在锁外供溯源使用，
+            # 与并发上传互不影响（每次溯源使用提交前或提交后的一整份摘要）。
             return {"resolver_id": resolver_id, "resolver_name": bucket["name"],
                     "count": len(bucket["observations"]),
-                    "observations": list(bucket["observations"])}
+                    "observations": [dict(o) for o in bucket["observations"]]}
 
     def list_resolvers(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -362,9 +445,23 @@ class Store:
         return ReportSet(id=f"rs-inline-{digest}", instances=inst_map, records=records, inline=True)
 
     def save_report(self, report: dict[str, Any]) -> None:
+        """保存排查报告。
+
+        报告先进入内存（``GET /investigations/{id}`` 立即可取回）；持久化失败
+        （如写盘故障窗口）只记一条内存审计，不向调用方抛错——值班场景要求
+        “写盘失败时查询和溯源继续使用此前摘要”，溯源结果本身不应因报告落盘
+        失败而 500。后续任意一次成功写盘会把内存中的报告一并原子落盘。
+        """
         with self._lock:
             self.reports[report["investigation_id"]] = report
-            self._persist_locked()
+            try:
+                self._persist_locked()
+            except OSError as exc:
+                self._log("investigation.save", None, False,
+                          f"报告 {report['investigation_id']} 已生成并保留在内存，"
+                          f"但状态落盘失败（{type(exc).__name__}: {exc}）；"
+                          f"待后续写盘成功时一并持久化",
+                          code="REPORT_PERSIST_FAILED")
 
     def get_report(self, investigation_id: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -408,3 +505,78 @@ def _obs_fingerprint(obs: dict[str, Any]) -> str:
         json.dumps({k: obs.get(k) for k in ("ts", "qname", "qtype", "value", "ttl_remaining")},
                    sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()
+
+
+def _obs_brief(obs: dict[str, Any]) -> str:
+    return (f"ts={obs.get('ts')} {obs.get('qname')} {obs.get('qtype')} "
+            f"value={obs.get('value')} ttl_remaining={obs.get('ttl_remaining')}")
+
+
+def _capture_id_conflict(oid: str, left: dict[str, Any], right: dict[str, Any], scope: str) -> StoreError:
+    return StoreError(
+        "CAPTURE_ID_CONFLICT",
+        f"observation_id {oid!r} {scope}但内容不同：[{_obs_brief(left)}] vs "
+        f"[{_obs_brief(right)}]；同号异内容会导致批查/溯源误报冲突，"
+        f"整批退回，该解析器此前的名称与摘要保持不变",
+        409,
+    )
+
+
+def _reconcile_capture_observations(
+    existing: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+    mode: str,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """按 observation_id 核对并合并抓包观测（纯函数，不触碰 Store 状态）。
+
+    返回 ``(提交后的完整有序前列表, 计数)``；任何同号异内容都抛
+    :class:`StoreError`，由调用方保证整批不生效。
+
+    - ``replace``：只核对本批内部同号；同号同内容折叠为一条，同号异内容冲突。
+      旧摘要不参与核对，结果即本批去重后的全部观测。
+    - ``append``：先与该解析器已有同号记录核对，再核对本批内部；
+      同号同内容只保留一条（已有记录优先，不重复写入），同号异内容冲突。
+    """
+    stats = {"deduped": 0, "added": 0, "idempotent": 0}
+
+    if mode == "replace":
+        merged: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        for obs in incoming:
+            oid = obs["observation_id"]
+            prior = by_id.get(oid)
+            if prior is not None:
+                if _obs_fingerprint(prior) != _obs_fingerprint(obs):
+                    raise _capture_id_conflict(oid, prior, obs, "在本批内重复出现")
+                stats["deduped"] += 1  # 批内同号同内容：折叠
+                continue
+            by_id[oid] = obs
+            merged.append(obs)
+        stats["added"] = len(merged)
+        return merged, stats
+
+    # append：已有记录原样作为合并基底（不修改这些 dict）
+    existing_by_id: dict[str, dict[str, Any]] = {o["observation_id"]: o for o in existing}
+    merged = list(existing)
+    batch_by_id: dict[str, dict[str, Any]] = {}
+    for obs in incoming:
+        oid = obs["observation_id"]
+        old = existing_by_id.get(oid)
+        if old is not None:
+            # 与该解析器已有同号记录核对（无论本批内是否也重号）
+            if _obs_fingerprint(old) != _obs_fingerprint(obs):
+                raise _capture_id_conflict(oid, old, obs, "与该解析器已有记录同号")
+            stats["idempotent"] += 1
+            stats["deduped"] += 1
+            continue
+        earlier = batch_by_id.get(oid)
+        if earlier is not None:
+            # 本批内部重号（且该 ID 不在已有摘要中）
+            if _obs_fingerprint(earlier) != _obs_fingerprint(obs):
+                raise _capture_id_conflict(oid, earlier, obs, "在本批内重复出现")
+            stats["deduped"] += 1
+            continue
+        batch_by_id[oid] = obs
+        merged.append(obs)
+        stats["added"] += 1
+    return merged, stats

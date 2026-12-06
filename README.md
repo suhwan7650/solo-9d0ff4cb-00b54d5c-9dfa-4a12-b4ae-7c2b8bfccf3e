@@ -93,11 +93,18 @@ docker compose down -v
 ### 在 /docs 里的最短演示路径
 
 1. 打开 `http://localhost:8000/docs`；
-2. 找到 **`POST /api/v1/investigations`** → “Try it out”；
-3. 请求体选择第一个示例（`resolver_id = resolver-shanghai-01` 且带错地址线索），
-   或直接粘贴 `GET /api/v1/demo/scenario` 返回的完整内联载荷；
-4. Execute，查看 `summary`、`segments[].generations[].explanations`、
+2. （可选）先在 **`POST /api/v1/captures`** → “Try it out” 里上传一份抓包摘要：
+   填入 `resolver_id`（如 `duty-resolver-01`）与 `observations`，Execute 后可用
+   `GET /api/v1/captures?resolver_id=duty-resolver-01` 批查；
+3. 找到 **`POST /api/v1/investigations`** → “Try it out”；
+4. 请求体选择第一个示例（`resolver_id = resolver-shanghai-01` 且带错地址线索），
+   或把上一步的 `resolver_id` 填入 `{"resolver_id": "duty-resolver-01"}`，
+   也可直接粘贴 `GET /api/v1/demo/scenario` 返回的完整内联载荷；
+5. Execute，查看 `summary`、`segments[].generations[].explanations`、
    `chains`、`findings` 与中文 `conclusion`。
+
+抓包 ID 冲突 / 写盘故障的原子性口径见 [§4.4](#44-抓包上报与-id-原子性)，
+可运行 `python3 scripts/verify_capture_atomicity.py` 对运行中的服务做 20 项核对。
 
 命令行等价演示：
 
@@ -106,6 +113,7 @@ docker compose down -v
 ./scripts/demo_walkthrough.sh                 # 完整 curl+jq 流程
 # 或 Python 版（需要 httpx：pip install -r requirements-dev.txt）
 python3 scripts/demo_api.py                   # 会打印跨实例/冲突/更正全过程
+python3 scripts/verify_capture_atomicity.py   # 抓包重号/冲突退回/写盘语义 HTTP 自测
 ```
 
 ---
@@ -124,7 +132,7 @@ DNS_TRACE_SEED_DEMO=1 uvicorn app.main:app --host 127.0.0.1 --port 8000
 DNS_TRACE_STATE_FILE=./.data/state.json DNS_TRACE_SEED_DEMO=1 \
   uvicorn app.main:app --host 127.0.0.1 --port 8000
 
-pytest -q                                   # 36 个测试
+pytest -q                                   # 47 个测试（含 11 个抓包原子性回归）
 ```
 
 > 本仓库开发环境为 Debian 12 + Python 3.11；`requirements.txt` 钉死了与
@@ -151,7 +159,7 @@ pytest -q                                   # 36 个测试
 | `GET /api/v1/history?instance_id=&qname=` | 查询当前报告集合 |
 | `GET /api/v1/history/revisions?instance_id=` | 更正审计链（含被替换的原快照） |
 | `GET /api/v1/history/audit` | 全部写入尝试（含被拒绝的错误更新） |
-| `POST /api/v1/captures` | 批量上报某递归解析器抓包摘要（`append` 幂等 / `replace`） |
+| `POST /api/v1/captures` | 批量上报某递归解析器抓包摘要（`append`/`replace`；同号同内容只存一条、同号异内容整批退回、写盘失败不提交，见 §4.4） |
 | `GET /api/v1/captures?resolver_id=` | **批查**抓包摘要（按时刻排序）；省略则列出解析器 |
 | `GET /api/v1/resolvers` | 已上报抓包的解析器列表 |
 | `POST /api/v1/investigations` | **核心：整批溯源**（有状态 `resolver_id` 或全内联） |
@@ -264,7 +272,7 @@ curl -sS -X POST http://localhost:8000/api/v1/investigations \
   集合，已生成报告（`GET /api/v1/investigations/{id}`）不可变，仍可复现
   当时结论——即“整批排查使用同一份报告集合”。
 
-### 4.4 抓包上报
+### 4.4 抓包上报与 ID 原子性
 
 ```bash
 curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application/json' -d '{
@@ -278,8 +286,30 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
   ]}'
 ```
 
-同一 `observation_id` 重复上报幂等；同 ID 不同内容 → 409。`mode=replace`
-清空该解析器旧摘要后写入。
+**observation_id 核对口径（修复“冲突后先处理记录仍被查到、溯源误报冲突”）：**
+
+- `mode=append`（默认）：同时核对**本批内部**的重号与该解析器**已有**的同号记录；
+  `mode=replace`：只核对**本批内部**，旧摘要整体替换，不与旧同号记录比较。
+- 同 `observation_id` 且内容相同（`ts/qname/qtype/value/ttl_remaining` 规范化后
+  指纹一致）→ **只存一条**：批内重号折叠、对已有记录重复上报幂等跳过。
+  响应新增 `received / added / deduplicated / idempotent_matches` 计数，
+  `accepted` 仍为整批收到条数，`total` 为提交后该解析器摘要总数。
+- 同号内容不同 → HTTP `409` `CAPTURE_ID_CONFLICT`，错误信息给出冲突双方摘要；
+  **整批退回**：核对与候选整份构造在任何内存改动之前完成，批次中排在冲突项
+  之前的记录也不会写入内存或磁盘，解析器名称保持上一成功值；全新解析器被拒后
+  不会出现在 `GET /api/v1/resolvers`，拒绝事件进入 `/api/v1/history/audit`。
+- 写盘失败（如状态目录只读 / 磁盘满）→ HTTP `500` `CAPTURE_PERSIST_FAILED`：
+  候选整份先经 `state.json.tmp + os.replace` 原子落盘，失败则不提交内存，
+  旧状态文件完好；查询与 `POST /api/v1/investigations` 继续使用此前的解析器
+  名称和整份摘要（报告落盘失败也只降级为内存 + 审计 `REPORT_PERSIST_FAILED`，
+  不阻断溯源）；后续成功写盘与进程重启都只保留成功批次。
+- 所有读（`GET /api/v1/captures`、`/resolvers`、溯源取摘要）都在同一把锁内
+  取得整份快照副本；上传提交是桶对象的一次性替换，因此查询/溯源与上传交错时，
+  每次使用的都是**提交前或提交后的一整份摘要**，不会读到半批。
+
+回归与实测入口：`tests/test_captures_atomicity.py`（11 项，含 `FlakyWriteStore`
+故障注入与 8 写线程 + 6 读/溯源线程的交错测试）与
+`scripts/verify_capture_atomicity.py`（对运行中服务的 20 项 HTTP 核对）。
 
 ---
 
@@ -307,10 +337,12 @@ curl -X POST http://localhost:8000/api/v1/captures -H 'Content-Type: application
 │   ├── engine.py          # 缓存代聚类、候选匹配、冲突/漏报/错配诊断、链路与结论
 │   ├── store.py           # 线程安全存储、JSON 持久化、更正审计、报告集合快照
 │   └── seed.py            # 确定性演示场景
-├── tests/                 # 36 个 pytest（引擎场景 + HTTP 工作流 + 持久化）
+├── tests/                 # 47 个 pytest（引擎场景 + HTTP 工作流 + 持久化 + 抓包原子性）
+│   └── test_captures_atomicity.py  # 批内重号/冲突整批退回/写盘故障/并发快照（11 项）
 ├── scripts/
 │   ├── demo_api.py        # httpx 端到端演示（跨实例/冲突/更正）
-│   └── demo_walkthrough.sh# curl+jq 演示
+│   ├── demo_walkthrough.sh# curl+jq 演示
+│   └── verify_capture_atomicity.py # 对运行中服务核对抓包 ID 原子语义（20 项 HTTP 断言）
 ├── Dockerfile             # python:3.11-slim + 非 root 用户 + healthcheck
 ├── docker-compose.yml     # 单服务 + 命名卷 + 健康检查 + 自动种子
 ├── requirements.txt       # 运行时钉版依赖

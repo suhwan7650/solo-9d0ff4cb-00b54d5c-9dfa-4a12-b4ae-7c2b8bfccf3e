@@ -158,7 +158,14 @@ class CapturesBatchIn(BaseModel):
 
     resolver_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.\-:]+$", description="递归解析器 ID；整批排查限定同一解析器。")
     resolver_name: Optional[str] = Field(default=None, description="递归解析器可读名称。")
-    mode: Literal["append", "replace"] = Field(default="append", description="append=追加（同 observation_id 幂等）；replace=清空该解析器旧摘要后写入。")
+    mode: Literal["append", "replace"] = Field(
+        default="append",
+        description=(
+            "append=追加：核对本批内部及该解析器已有 observation_id，同号同内容只存一条（幂等），"
+            "同号异内容返回 409 并整批退回；replace=整体替换：只核对本批内部重号，"
+            "本批同号同内容折叠为一条、同号异内容整批退回。两种模式下写盘失败均不提交新批次。"
+        ),
+    )
     observations: list[CaptureObservationIn] = Field(min_length=1)
 
 
